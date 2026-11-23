@@ -49,3 +49,15 @@ ros2 launch turtlebot3_manipulation_moveit_config moveit_core.launch.py
 ros2 launch turtlebot3_manipulation_moveit_config servo.launch.py
 ros2 run turtlebot3_manipulation_teleop turtlebot3_manipulation_teleop
 `
+export TURTLEBOT3_MODEL=waffle
+ros2 launch turtlebot3_gazebo turtlebot3_world.launch.py
+`
+
+`
+ros2 launch turtlebot3_manipulation_moveit_config servo.launch.py
+`
+
+`
+sudo apt update
+sudo apt install ros-humble-moveit-servo
+`

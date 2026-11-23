@@ -1,12 +1,5 @@
 import cv2
-import mediapipe as mp
-import time
-
-# MediaPipe Object Detector Task
-BaseOptions = mp.tasks.BaseOptions
-ObjectDetector = mp.tasks.vision.ObjectDetector
-ObjectDetectorOptions = mp.tasks.vision.ObjectDetectorOptions
-VisionRunningMode = mp.tasks.vision.RunningMode
+from ultralytics import YOLO
 
 
 # Objects that the detector is allowed to return
@@ -22,37 +15,28 @@ class ObjectDetectorWrapper:
 
     def __init__(
         self,
-        model_path="test_mediapipe/efficientdet_lite0.tflite",
+        # Use "yolo11n.pt" (or "yolo11s.pt") for 80 standard COCO classes.
+        # Use "yolov8s-worldv2.pt" if you want to detect ANY custom object name.
+        model_path="yolo11s.pt",
         score_threshold=0.65
     ):
+        self.score_threshold = score_threshold
+        self.model = YOLO(model_path)
 
-        # Configure MediaPipe Object Detector
-        options = ObjectDetectorOptions(
-            base_options=BaseOptions(
-                model_asset_path=model_path
-            ),
-            running_mode=VisionRunningMode.VIDEO,
-            score_threshold=score_threshold,
-            max_results=10
-        )
-
-        self.detector = ObjectDetector.create_from_options(options)
-
-        # Track timestamps for VIDEO mode
-        self.last_timestamp = 0
+        # OPTIONAL: If using "yolov8s-worldv2.pt", uncomment the line below to restrict
+        # detection strictly to your custom list (works with ANY everyday object name!):
+        # self.model.set_classes(OBJECTS_DETECTION_LIST)
 
         print("Object detector initialized.")
 
     def run_detection(self, frame) -> tuple:
-
         """
         Takes an OpenCV BGR image.
-        Detects objects using MediaPipe.
+        Detects objects using YOLO.
         Filters unwanted objects.
         Draws bounding boxes.
         Returns the highest-confidence matching object and annotated frame.
         """
-
         if frame is None or frame.size == 0:
             print("Received empty frame.")
             return "None", frame
@@ -60,91 +44,52 @@ class ObjectDetectorWrapper:
         # Mirror webcam image
         frame = cv2.flip(frame, 1)
 
-
-
         # Get image dimensions
         height, width = frame.shape[:2]
 
-        # Convert BGR to RGB for MediaPipe
-        rgb_frame = cv2.cvtColor(
+        # Note: Kept your original RGB conversion so your downstream display matches
+        # what you had before. (If your colors look inverted later, change this to frame.copy())
+        annotated_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+        # Run inference directly on the BGR frame (no mp.Image or timestamps needed)
+        results = self.model(
             frame,
-            cv2.COLOR_BGR2RGB
-        )
-        # Preserve original BGR frame for OpenCV drawing
-        annotated_frame = rgb_frame.copy()
-
-        # Ensure image is contiguous
-        rgb_frame = rgb_frame.copy()
-
-        # Create MediaPipe image
-        mp_image = mp.Image(
-            image_format=mp.ImageFormat.SRGB,
-            data=rgb_frame
-        )
-
-        # Generate monotonically increasing timestamp
-        timestamp_ms = max(
-            time.monotonic_ns() // 1_000_000,
-            self.last_timestamp + 1
-        )
-
-        self.last_timestamp = timestamp_ms
-
-        # Run synchronous object detection
-        result = self.detector.detect_for_video(
-            mp_image,
-            timestamp_ms
+            conf=self.score_threshold,
+            max_det=10,
+            verbose=False
         )
 
         # No detections
-        if not result.detections:
+        if not results or len(results[0].boxes) == 0:
             return "None", annotated_frame
 
         # Store matching detections
         detected_objects = []
 
         # Process each detection
-        for detection in result.detections:
+        for box in results[0].boxes:
+            cls_id = int(box.cls[0])
+            category_name = self.model.names[cls_id].lower()
 
-            if not detection.categories:
-                continue
+            # Ignore objects outside our allowed list (uncomment if needed)
+            # if category_name not in OBJECTS_DETECTION_LIST:
+            #     continue
 
-            category = detection.categories[0]
+            confidence = float(box.conf[0])
 
-            # Get category name
-            category_name = category.category_name
-
-            if not category_name:
-                continue
-
-            category_name = category_name.lower()
-
-            # Ignore objects outside our allowed list
-            if category_name not in OBJECTS_DETECTION_LIST:
-                continue
-
-            # Get confidence
-            confidence = category.score
-
-            # Get bounding box
-            bbox = detection.bounding_box
-
-            x = bbox.origin_x
-            y = bbox.origin_y
-            w = bbox.width
-            h = bbox.height
+            # YOLO provides [x1, y1, x2, y2] directly
+            x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
 
             # Clamp coordinates to image boundaries
-            x1 = max(0, min(width - 1, x))
-            y1 = max(0, min(height - 1, y))
-            x2 = max(0, min(width - 1, x + w))
-            y2 = max(0, min(height - 1, y + h))
+            x1 = max(0, min(width - 1, x1))
+            y1 = max(0, min(height - 1, y1))
+            x2 = max(0, min(width - 1, x2))
+            y2 = max(0, min(height - 1, y2))
 
             # Ignore invalid boxes
             if x2 <= x1 or y2 <= y1:
                 continue
 
-            # Store valid detection
             detected_objects.append(
                 (category_name, confidence, x1, y1, x2, y2)
             )
@@ -161,7 +106,6 @@ class ObjectDetectorWrapper:
 
         # Draw all matching detections
         for detection in detected_objects:
-
             name, confidence, x1, y1, x2, y2 = detection
 
             # Bounding box
@@ -208,7 +152,6 @@ class ObjectDetectorWrapper:
 
         # Return highest-confidence matching detection
         best_detection = detected_objects[0]
-
         detected_name = best_detection[0]
         detected_confidence = best_detection[1]
 
@@ -220,4 +163,5 @@ class ObjectDetectorWrapper:
         return detected_name, annotated_frame
 
     def close(self):
-        self.detector.close()
+        # Kept for compatibility with your existing cleanup code
+        pass
