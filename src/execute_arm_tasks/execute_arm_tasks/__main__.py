@@ -67,7 +67,7 @@ def main():
     node = MoveArmXYZ()
     
     # Coordinates in meters relative to 'link1' (X: forward, Y: left, Z: up)
-    node.send_xyz_goal(0.20, 0.00, 0.15)
+    node.send_xyz_goal(0.0, 0.00, 0.4)
     
     node.destroy_node()
     rclpy.shutdown()
