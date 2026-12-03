@@ -7,16 +7,23 @@
 # 3 - command subscriber (arm)
 # 4 - SLAM publisher
 
-
-# 1. Source your ROS 2 installation and workspace
-# source /opt/ros/humble/setup.bash # Change 'humble' to your ROS 2 distro (e.g., iron, jazzy)
-# source ~/ros2_ws/install/setup.bash # Remove or adjust if you don't have a local overlay
+# Only activate .venv if your nodes strictly require venv packages AND it was built with --system-site-packages
 source .venv/bin/activate
 
-# 2. Clean up all background processes when you press Ctrl+C
-trap "echo 'Shutting down nodes...'; kill 0" SIGINT
+# 2. Clean up all child processes cleanly on Ctrl+C
+trap 'echo "Shutting down nodes..."; kill $(jobs -p) 2>/dev/null; exit' SIGINT SIGTERM
 
-ros2 run image_publisher run
+# 3. Start hardware bringup first and wait for ros2_control to initialize
+ros2 launch turtlebot3_manipulation_bringup hardware.launch.py &
+sleep 6
 
-# 5. Keep the script running until Ctrl+C is pressed
+# 4. Start MoveIt and wait for /move_action server to come online
+ros2 launch turtlebot3_manipulation_moveit_config move_group.launch.py &
+sleep 8
+
+# 5. Start your custom nodes
+ros2 run image_publisher run &
+ros2 run execute_arm_tasks run &
+
+# 6. Keep script alive until Ctrl+C
 wait
