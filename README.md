@@ -43,10 +43,44 @@ pip uninstall numpy
 pip install "numpy<2"
 `
 
-# manipulation
 
-`$ sudo apt install ros-humble-dynamixel-sdk ros-humble-ros2-control ros-humble-ros2-controllers ros-humble-gripper-controllers ros-humble-moveit*
-$ cd ~/turtlebot3_ws/src/
-$ git clone -b humble https://github.com/ROBOTIS-GIT/turtlebot3_manipulation.git
-$ cd ~/turtlebot3_ws && colcon build --symlink-install
+
+# manipulation
+# ENSURE you do not have your venv activated for this!! it is a pita to unfk
+
+`
+sudo apt install ros-humble-dynamixel-sdk ros-humble-ros2-control ros-humble-ros2-controllers ros-humble-gripper-controllers ros-humble-moveit*
+cd ~/turtlebot3_ws/src/
+git clone -b humble https://github.com/ROBOTIS-GIT/turtlebot3_manipulation.git
+cd ~/turtlebot3_ws && colcon build --symlink-install
+`
+
+% PI
+`
+export OPENCR_PORT=/dev/ttyACM0
+export OPENCR_MODEL=turtlebot3_manipulation
+rm -rf ./opencr_update.tar.bz2
+wget https://github.com/ROBOTIS-GIT/OpenCR-Binaries/raw/master/turtlebot3/ROS2/latest/opencr_update.tar.bz2
+tar -xvf opencr_update.tar.bz2
+cd ./opencr_update
+./update.sh $OPENCR_PORT $OPENCR_MODEL.opencr
+
+`
+
+
+# Local
+deactivate
+cd ~/turtlebot3_ws/src/
+git clone -b humble https://github.com/ROBOTIS-GIT/turtlebot3_simulations.git
+cd ~/turtlebot3_ws && colcon build --symlink-install
+`
+
+# pi side 
+
+`
+pkill -9 -f ros2 || true
+ls -l /dev/ttyACM* /dev/ttyUSB*
+sudo chmod a+rw /dev/ttyACM* /dev/ttyUSB* 2>/dev/null || true
+export ROS_DOMAIN_ID=0
+ros2 launch turtlebot3_manipulation_bringup hardware.launch.py
 `
