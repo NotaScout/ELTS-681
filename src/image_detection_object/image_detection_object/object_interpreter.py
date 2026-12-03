@@ -1,6 +1,6 @@
 import cv2
 from ultralytics import YOLO
-
+from huggingface_hub import hf_hub_download
 
 # Objects that the detector is allowed to return
 OBJECTS_DETECTION_LIST = [
@@ -17,8 +17,9 @@ class ObjectDetectorWrapper:
         self,
         # Use "yolo11n.pt" (or "yolo11s.pt") for 80 standard COCO classes.
         # Use "yolov8s-worldv2.pt" if you want to detect ANY custom object name.
-        model_path="yolo11s.pt",
-        score_threshold=0.65
+        # model_path="yolo11n.pt",
+        model_path = hf_hub_download(repo_id="abhishekdey/bottle-yolo26-seg", filename="best.pt"),
+        score_threshold=0.10
     ):
         self.score_threshold = score_threshold
         self.model = YOLO(model_path)
@@ -42,7 +43,7 @@ class ObjectDetectorWrapper:
             return "None", frame
 
         # Mirror webcam image
-        frame = cv2.flip(frame, 1)
+        # frame = cv2.flip(frame, 1)
 
         # Get image dimensions
         height, width = frame.shape[:2]
@@ -50,6 +51,7 @@ class ObjectDetectorWrapper:
         # Note: Kept your original RGB conversion so your downstream display matches
         # what you had before. (If your colors look inverted later, change this to frame.copy())
         annotated_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        
 
         # Run inference directly on the BGR frame (no mp.Image or timestamps needed)
         results = self.model(

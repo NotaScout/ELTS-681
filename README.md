@@ -61,3 +61,20 @@ ros2 launch turtlebot3_manipulation_moveit_config servo.launch.py
 sudo apt update
 sudo apt install ros-humble-moveit-servo
 `
+
+# april tag detector
+`
+ros2 run apriltag_ros apriltag_node --ros-args \
+  -p image_transport:=compressed \
+  -p family:=36h11 \
+  -p size:=0.16 \
+  -r image_rect:=/video_frames \
+  -r camera_info:=/video_frames/camera_info
+
+
+`
+
+`
+#subscriber
+ros2 topic echo /detections
+`
