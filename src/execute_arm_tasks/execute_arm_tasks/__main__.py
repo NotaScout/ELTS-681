@@ -1,75 +1,73 @@
 import rclpy
 from rclpy.node import Node
 from rclpy.action import ActionClient
-from moveit_msgs.action import MoveGroup
-from moveit_msgs.msg import Constraints, PositionConstraint
-from shape_msgs.msg import SolidPrimitive
-from geometry_msgs.msg import Pose
+from control_msgs.action import FollowJointTrajectory, GripperCommand
+from trajectory_msgs.msg import JointTrajectoryPoint
+from builtin_interfaces.msg import Duration
 
-class MoveArmXYZ(Node):
+class ModernArmGraspController(Node):
     def __init__(self):
-        super().__init__('move_arm_xyz')
-        self._action_client = ActionClient(self, MoveGroup, '/move_action')
+        super().__init__('modern_arm_grasp_controller')
+        # Action clients for standard ros2_control controllers
+        self.arm_client = ActionClient(
+            self, FollowJointTrajectory, '/arm_controller/follow_joint_trajectory'
+        )
+        self.gripper_client = ActionClient(
+            self, GripperCommand, '/gripper_controller/gripper_cmd'
+        )
 
-    def send_xyz_goal(self, x, y, z):
-        self.get_logger().info('Waiting for /move_action server...')
-        self._action_client.wait_for_server()
-
-        goal_msg = MoveGroup.Goal()
-        goal_msg.request.group_name = 'arm'
-        goal_msg.request.num_planning_attempts = 10
-        goal_msg.request.allowed_planning_time = 5.0
-
-        # Define a PositionConstraint (allows any gripper orientation for the 4-DOF arm)
-        pos_constraint = PositionConstraint()
-        pos_constraint.header.frame_id = 'link1'  # Base frame of OpenMANIPULATOR-X
-        pos_constraint.link_name = 'end_effector_link'
-
-        # Create a small 1cm bounding sphere around the target (x, y, z)
-        sphere = SolidPrimitive()
-        sphere.type = SolidPrimitive.SPHERE
-        sphere.dimensions = [0.01]  # 1 cm tolerance radius
-
-        target_pose = Pose()
-        target_pose.position.x = float(x)
-        target_pose.position.y = float(y)
-        target_pose.position.z = float(z)
-        target_pose.orientation.w = 1.0
-
-        pos_constraint.constraint_region.primitives.append(sphere)
-        pos_constraint.constraint_region.primitive_poses.append(target_pose)
-        pos_constraint.weight = 1.0
-
-        constraints = Constraints()
-        constraints.position_constraints.append(pos_constraint)
-        goal_msg.request.goal_constraints.append(constraints)
-
-        self.get_logger().info(f'Moving arm to x={x}, y={y}, z={z}...')
-        send_goal_future = self._action_client.send_goal_async(goal_msg)
-        rclpy.spin_until_future_complete(self, send_goal_future)
-
-        goal_handle = send_goal_future.result()
-        if not goal_handle.accepted:
-            self.get_logger().error('Goal rejected by MoveGroup!')
-            return
-
-        get_result_future = goal_handle.get_result_async()
-        rclpy.spin_until_future_complete(self, get_result_future)
-        result = get_result_future.result().result
+    def move_arm_joints(self, joint_angles, duration_sec=2):
+        self.arm_client.wait_for_server()
+        goal = FollowJointTrajectory.Goal()
+        goal.trajectory.joint_names = ['joint1', 'joint2', 'joint3', 'joint4']
         
-        if result.error_code.val == 1:
-            self.get_logger().info('Success! Arm reached target.')
-        else:
-            self.get_logger().error(f'Planning/Execution failed with MoveIt error code: {result.error_code.val}')
+        point = JointTrajectoryPoint()
+        point.positions = [float(a) for a in joint_angles]
+        point.time_from_start = Duration(sec=int(duration_sec), nanosec=0)
+        goal.trajectory.points = [point]
+
+        future = self.arm_client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, future)
+        goal_handle = future.result()
+        
+        res_future = goal_handle.get_result_async()
+        rclpy.spin_until_future_complete(self, res_future)
+
+    def move_gripper(self, position):
+        position = position * -1
+        # Open: ~0.019 | Closed: ~-0.01
+        self.gripper_client.wait_for_server()
+        goal = GripperCommand.Goal()
+        goal.command.position = float(position)
+        goal.command.max_effort = 1.0
+
+        future = self.gripper_client.send_goal_async(goal)
+        rclpy.spin_until_future_complete(self, future)
+        goal_handle = future.result()
+        
+        res_future = goal_handle.get_result_async()
+        rclpy.spin_until_future_complete(self, res_future)
 
 def main():
     rclpy.init()
-    node = MoveArmXYZ()
-    
-    # Coordinates in meters relative to 'link1' (X: forward, Y: left, Z: up)
-    node.send_xyz_goal(0.0, 0.00, 0.4)
-    
-    node.destroy_node()
+    controller = ModernArmGraspController()
+
+    # 1. Open gripper
+    controller.move_gripper(0.019)
+
+    # 2. Reach UP (joint1=base, joint2=shoulder, joint3=elbow, joint4=wrist in radians)
+    controller.move_arm_joints([0.0, -0.5, 0.3, 0.2], duration_sec=2)
+
+    # 3. Reach FORWARD
+    controller.move_arm_joints([0.0, 0.4, -0.2, -0.2], duration_sec=2)
+
+    # 4. Close gripper to grab object
+    controller.move_gripper(-0.01)
+
+    # 5. Lift object up
+    controller.move_arm_joints([0.0, -0.3, 0.1, 0.2], duration_sec=2)
+
+    controller.destroy_node()
     rclpy.shutdown()
 
 if __name__ == '__main__':
