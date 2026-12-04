@@ -25,6 +25,11 @@ fuser -v /dev/video*
 `
 `
 kill -9 <PID>
+
+# publish message onece
+
+`
+ros2 topic pub --once /my_number std_msgs/msg/Int32 '{data: 42}'
 `
 
 # run image publisher 
