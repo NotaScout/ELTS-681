@@ -1,212 +1,222 @@
 import rclpy
 from rclpy.node import Node
+from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import Twist
 from sensor_msgs.msg import LaserScan
+from nav_msgs.msg import Odometry
 from std_msgs.msg import String
 from std_srvs.srv import SetBool
+from apriltag_msgs.msg import AprilTagDetectionArray
 import json
 import math
 import time
+
+from lidar_processor import LidarProcessor
+from motion_behaviors import MotionBehaviors
 
 
 class MissionControllerNode(Node):
     def __init__(self):
         super().__init__('mission_controller_node')
 
-        # --- State Machine Variables ---
-        # States: 'IDLE', 'EXPLORE_AND_MAP', 'SEARCH_TAG', 'ARRIVED'
-        self.state = 'IDLE'
-        self.min_front_dist = float('inf')
-        self.left_dist = float('inf')
-        self.right_dist = float('inf')
+        self.lidar = LidarProcessor(yaw_offset_deg=0.0)
+        self.motion = MotionBehaviors()
 
-        # Vision tracking data
+        # --- State Machine ---
+        self.state = 'IDLE'  # 'IDLE', 'EXPLORE_AND_MAP', 'SEARCH_TAG', 'ARRIVED'
+
+        # --- Robot Odometry Pose ---
+        self.robot_x = 0.0
+        self.robot_y = 0.0
+        self.robot_yaw = 0.0
+
+        # --- AprilTag Tracking & Saved Memory ---
         self.tag_visible = False
+        self.tag_center_x = 320.0
+        self.image_width = 640.0
+        self.target_tag_id = None
         self.last_tag_seen_time = 0.0
-        self.tag_timeout = 0.8  # Seconds to remember tag between frames
+        self.tag_timeout = 0.8
 
-        # --- Labels matching your HandDetector & ObjectDetectorWrapper ---
-        # Update these strings if your detectors output slightly different names
+        # Stores (x, y, bearing_yaw) when tag is spotted during mapping
+        self.saved_tag_pose = None
+        self.navigating_to_saved = False
+
+        # --- Gesture Labels ---
         self.GESTURE_1_LABELS = {'open_palm', 'open palm', 'palm', 'five', 'paper'}
         self.GESTURE_2_LABELS = {'fist', 'closed_fist', 'closed fist', 'rock'}
-        self.TARGET_TAG_LABELS = {'tag', 'apriltag', 'aruco', 'target', 'bottle', 'cup', 'stop sign'}
 
-        # --- Safety & Tuning Parameters ---
-        self.obstacle_threshold = 0.55   # Meters to trigger avoidance
-        self.stop_distance = 0.45        # Meters to stop in front of visual tag
-        self.linear_speed = 0.22         # m/s
-        self.angular_speed = 0.55        # rad/s
-
-        # --- 1. SUBSCRIBERS (Inputs) ---
-        self.vision_sub = self.create_subscription(
-            String,
-            'robot_functions',   # Matches your ImageSubscriber publisher topic
-            self.vision_callback,
-            10
+        # --- Subscribers ---
+        self.gesture_sub = self.create_subscription(
+            String, 'robot_functions', self.gesture_callback, 10
         )
-
+        self.tag_sub = self.create_subscription(
+            AprilTagDetectionArray, '/detections', self.tag_callback, 10
+        )
         self.scan_sub = self.create_subscription(
-            LaserScan,
-            '/scan',
-            self.scan_callback,
-            10
+            LaserScan, '/scan', self.scan_callback, qos_profile_sensor_data
+        )
+        self.odom_sub = self.create_subscription(
+            Odometry, '/odom', self.odom_callback, qos_profile_sensor_data
         )
 
-        # --- 2. PUBLISHERS (Outputs) ---
+        # --- Publishers ---
         self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
         self.hmi_pub = self.create_publisher(String, '/hmi/led', 10)
         self.status_pub = self.create_publisher(String, '/robot_status', 10)
 
-        # --- 3. SLAM CONTROL SERVICE CLIENT ---
+        # --- SLAM Pause Service ---
         self.slam_pause_client = self.create_client(
             SetBool, '/slam_toolbox/pause_new_measurements'
         )
 
-        # Control Loop Timer (10 Hz) & Telemetry Timer (1 Hz)
         self.control_timer = self.create_timer(0.1, self.control_loop)
         self.status_timer = self.create_timer(1.0, self.publish_status)
 
-        self.get_logger().info('Mission Controller listening on "robot_functions" and "/scan"...')
+        self.get_logger().info('Modular Mission Controller with Tag Memory initialized.')
         self.trigger_hmi('SYSTEM_READY_BLUE')
 
     # =========================================================================
     # CALLBACKS
     # =========================================================================
-    def vision_callback(self, msg: String):
-        """Processes plain string detections published by ImageSubscriber."""
-        detection = msg.data.strip().lower()
+    def odom_callback(self, msg: Odometry):
+        self.robot_x = msg.pose.pose.position.x
+        self.robot_y = msg.pose.pose.position.y
 
-        if detection in ('none', ''):
+        # Convert quaternion to yaw
+        q = msg.pose.pose.orientation
+        siny_cosp = 2.0 * (q.w * q.z + q.x * q.y)
+        cosy_cosp = 1.0 - 2.0 * (q.y * q.y + q.z * q.z)
+        self.robot_yaw = math.atan2(siny_cosp, cosy_cosp)
+
+    def gesture_callback(self, msg: String):
+        gesture = msg.data.strip().lower()
+
+        if gesture in self.GESTURE_1_LABELS and self.state != 'EXPLORE_AND_MAP':
+            self.get_logger().info(f'Gesture 1 ("{gesture}") -> Starting SLAM & Exploration')
+            self.state = 'EXPLORE_AND_MAP'
+            self.set_slam_paused(False)
+            self.trigger_hmi('GESTURE_1_CONFIRMED_GREEN_BEEP')
+
+        elif gesture in self.GESTURE_2_LABELS and self.state != 'SEARCH_TAG':
+            self.get_logger().info(f'Gesture 2 ("{gesture}") -> Turning OFF SLAM & Searching for Tag')
+            self.state = 'SEARCH_TAG'
+            self.tag_visible = False
+            # If we spotted the tag earlier during mapping, head back there first!
+            self.navigating_to_saved = (self.saved_tag_pose is not None)
+            self.set_slam_paused(True)
+            self.trigger_hmi('GESTURE_2_CONFIRMED_YELLOW_BEEP')
+
+    def tag_callback(self, msg: AprilTagDetectionArray):
+        if not msg.detections:
             return
 
-        # --- Gesture 1: Open Palm -> Start Autonomous Exploration & SLAM ---
-        if detection in self.GESTURE_1_LABELS:
-            if self.state != 'EXPLORE_AND_MAP':
-                self.get_logger().info(f'Gesture 1 ("{detection}") -> Starting SLAM & Exploration')
-                self.state = 'EXPLORE_AND_MAP'
-                self.set_slam_paused(False)  # Enable SLAM mapping
-                self.trigger_hmi('GESTURE_1_CONFIRMED_GREEN_BEEP')
-            return
+        for detection in msg.detections:
+            if self.target_tag_id is None or detection.id == self.target_tag_id:
+                self.tag_visible = True
+                self.tag_center_x = detection.centre.x
+                self.last_tag_seen_time = time.time()
 
-        # --- Gesture 2: Fist -> Turn OFF SLAM & Search for Visual Tag ---
-        if detection in self.GESTURE_2_LABELS:
-            if self.state != 'SEARCH_TAG':
-                self.get_logger().info(f'Gesture 2 ("{detection}") -> Turning OFF SLAM & Searching for Tag')
-                self.state = 'SEARCH_TAG'
-                self.tag_visible = False
-                self.set_slam_paused(True)   # Pause/Turn off SLAM mapping
-                self.trigger_hmi('GESTURE_2_CONFIRMED_YELLOW_BEEP')
-            return
+                # Save/update tag sighting location whenever seen (especially during mapping)
+                # Adjust bearing slightly using horizontal camera offset (~60 deg horizontal FOV)
+                image_center_x = self.image_width / 2.0
+                norm_x = (self.tag_center_x - image_center_x) / image_center_x
+                camera_angle_offset = -norm_x * math.radians(30.0)
+                tag_bearing = self.robot_yaw + camera_angle_offset
 
-        # --- Target Object / Visual Tag Detection ---
-        if detection in self.TARGET_TAG_LABELS:
-            self.tag_visible = True
-            self.last_tag_seen_time = time.time()
+                if self.saved_tag_pose is None and self.state == 'EXPLORE_AND_MAP':
+                    self.get_logger().info(
+                        f'AprilTag spotted during mapping! Saved location: '
+                        f'x={self.robot_x:.2f}, y={self.robot_y:.2f}'
+                    )
+                    self.trigger_hmi('TAG_MEMORIZED_FLASH')
+
+                self.saved_tag_pose = (self.robot_x, self.robot_y, tag_bearing)
+                break
 
     def scan_callback(self, msg: LaserScan):
-        """Extracts minimum distances in front, left, and right cones from LiDAR."""
-        ranges = msg.ranges
-        num_readings = len(ranges)
-        if num_readings == 0:
-            return
-
-        def get_min_range(slice_ranges):
-            valid = [r for r in slice_ranges if msg.range_min < r < msg.range_max]
-            return min(valid) if valid else float('inf')
-
-        # Assuming 0 index is straight ahead
-        cone = num_readings // 12  # ~30 degree slices
-        front_ranges = ranges[:cone] + ranges[-cone:]
-        left_ranges = ranges[cone:cone * 3]
-        right_ranges = ranges[-cone * 3:-cone]
-
-        self.min_front_dist = get_min_range(front_ranges)
-        self.left_dist = get_min_range(left_ranges)
-        self.right_dist = get_min_range(right_ranges)
+        self.lidar.update(msg)
 
     # =========================================================================
-    # MAIN CONTROL LOOP (10 Hz)
+    # CONTROL LOOP
     # =========================================================================
     def control_loop(self):
-        cmd = Twist()
-
-        # Expire tag visibility if not seen recently (prevents flickering stops)
         if self.tag_visible and (time.time() - self.last_tag_seen_time > self.tag_timeout):
             self.tag_visible = False
 
         if self.state in ('IDLE', 'ARRIVED'):
-            self.cmd_vel_pub.publish(cmd)
+            self.cmd_vel_pub.publish(Twist())
             return
 
-        # ---------------------------------------------------------------------
-        # MODE 1: AUTONOMOUS EXPLORATION & MAPPING
-        # ---------------------------------------------------------------------
-        elif self.state == 'EXPLORE_AND_MAP':
-            if self.min_front_dist < self.obstacle_threshold:
-                cmd.linear.x = 0.0
-                cmd.angular.z = self.angular_speed if self.left_dist > self.right_dist else -self.angular_speed
-            else:
-                cmd.linear.x = self.linear_speed
-                if self.left_dist < 0.45:
-                    cmd.angular.z = -0.3
-                elif self.right_dist < 0.45:
-                    cmd.angular.z = 0.3
+        if self.state == 'EXPLORE_AND_MAP':
+            cmd = self.motion.compute_explore_cmd(
+                self.lidar.front_dist,
+                self.lidar.left_dist,
+                self.lidar.right_dist
+            )
+            self.cmd_vel_pub.publish(cmd)
 
-        # ---------------------------------------------------------------------
-        # MODE 2: VISUAL TAG SEARCH & PROXIMITY ARRIVAL
-        # ---------------------------------------------------------------------
         elif self.state == 'SEARCH_TAG':
-            if not self.tag_visible:
-                # Rotate slowly to scan the room for the target object/tag
-                cmd.linear.x = 0.0
-                cmd.angular.z = 0.35  # Slow rotation so camera doesn't motion-blur
-            else:
-                # Tag is in camera view! Check LiDAR distance to stop safely
-                if self.min_front_dist <= self.stop_distance:
-                    self.get_logger().info('Target reached! Stopping safely.')
-                    self.state = 'ARRIVED'
-                    self.trigger_hmi('ARRIVED_SOLID_PURPLE_CHIME')
-                    self.cmd_vel_pub.publish(Twist())
-                    return
+            # If the live camera already sees the tag, align & approach immediately
+            if self.tag_visible:
+                self.navigating_to_saved = False
 
-                # Drive forward toward the detected tag/object
-                cmd.angular.z = 0.0
-                if self.min_front_dist > self.stop_distance + 0.20:
-                    cmd.linear.x = self.linear_speed * 0.8
-                else:
-                    cmd.linear.x = 0.08  # Slow creep for final approach
+            # If we have a saved pose from mapping and haven't re-acquired visual lock yet
+            if self.navigating_to_saved and self.saved_tag_pose is not None:
+                tx, ty, tyaw = self.saved_tag_pose
+                cmd, reached = self.motion.compute_goto_waypoint_cmd(
+                    self.robot_x, self.robot_y, self.robot_yaw,
+                    tx, ty, tyaw,
+                    self.lidar.front_dist, self.lidar.left_dist, self.lidar.right_dist
+                )
+                self.cmd_vel_pub.publish(cmd)
+                if reached:
+                    self.get_logger().info('Arrived at saved tag area; scanning visually...')
+                    self.navigating_to_saved = False
+                return
 
-        self.cmd_vel_pub.publish(cmd)
+            # Visual servoing / room scan fallback
+            cmd, arrived = self.motion.compute_tag_search_cmd(
+                self.tag_visible,
+                self.tag_center_x,
+                self.image_width,
+                self.lidar.front_dist
+            )
+            self.cmd_vel_pub.publish(cmd)
+
+            if arrived:
+                self.get_logger().info('AprilTag reached! Stopping safely.')
+                self.state = 'ARRIVED'
+                self.trigger_hmi('ARRIVED_SOLID_PURPLE_CHIME')
 
     # =========================================================================
-    # HELPER METHODS (SLAM, HMI, Telemetry)
+    # HELPERS
     # =========================================================================
     def set_slam_paused(self, pause: bool):
-        """Pauses or resumes slam_toolbox mapping."""
         if not self.slam_pause_client.wait_for_service(timeout_sec=1.0):
-            self.get_logger().warn('SLAM pause service (/slam_toolbox/pause_new_measurements) not found.')
+            self.get_logger().warn('SLAM pause service unavailable.')
             return
-
         req = SetBool.Request()
         req.data = pause
-        future = self.slam_pause_client.call_async(req)
-        future.add_done_callback(
-            lambda f: self.get_logger().info(f'SLAM Mapping Paused = {pause}')
-        )
+        self.slam_pause_client.call_async(req)
 
     def trigger_hmi(self, pattern: str):
-        """Publishes LED/Audio trigger commands to /hmi/led."""
         msg = String()
         msg.data = pattern
         self.hmi_pub.publish(msg)
 
     def publish_status(self):
-        """Publishes periodic state telemetry to /robot_status."""
+        def fmt(val):
+            return round(val, 2) if not math.isinf(val) else -1.0
+
         status_payload = {
             'state': self.state,
             'slam_active': self.state == 'EXPLORE_AND_MAP',
-            'front_clearance_m': round(self.min_front_dist, 2) if not math.isinf(self.min_front_dist) else -1.0,
-            'tag_visible': self.tag_visible
+            'front_m': fmt(self.lidar.front_dist),
+            'left_m': fmt(self.lidar.left_dist),
+            'right_m': fmt(self.lidar.right_dist),
+            'tag_visible': self.tag_visible,
+            'tag_saved': self.saved_tag_pose is not None
         }
         msg = String()
         msg.data = json.dumps(status_payload)

@@ -83,3 +83,11 @@ ros2 run apriltag_ros apriltag_node --ros-args \
 #subscriber
 ros2 topic echo /detections
 `
+
+`
+ros2 topic pub --once /robot_functions std_msgs/msg/String "{data: 'fist'}"
+`
+
+`
+ros2 topic pub --once /robot_functions std_msgs/msg/String "{data: 'open_palm'}"
+`
