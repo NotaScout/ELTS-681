@@ -70,3 +70,5 @@ Testing/
 venv/
 
 *.pyc
+
+install/
