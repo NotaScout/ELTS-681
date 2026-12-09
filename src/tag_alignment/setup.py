@@ -24,7 +24,7 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'run = tag_allignment.tag_allign:main'
+            'run = tag_alignment.tag_allign:main'
         ],
     },
 )
