@@ -17,15 +17,15 @@ export TURTLEBOT3_MODEL=waffle
 trap "echo 'Shutting down nodes...'; kill 0" SIGINT
 
 # 3. Start the AprilTag node in the background (&)
-ros2 run apriltag_ros apriltag_node --ros-args \
-  -p image_transport:=compressed \
-  -p family:=36h11 \
-  -p size:=0.16 \
-  -r image_rect:=/video_frames \
-  -r camera_info:=/video_frames/camera_info &
+# ros2 run apriltag_ros apriltag_node --ros-args \
+#   -p image_transport:=compressed \
+#   -p family:=36h11 \
+#   -p size:=0.16 \
+#   -r image_rect:=/video_frames \
+#   -r camera_info:=/video_frames/camera_info &
 
 # Optional: Wait a second if subsequent nodes depend on the first one starting up
-sleep 2
+# sleep 2
 
 ros2 run image_detection_object run
 
