@@ -68,7 +68,10 @@ vcpkg_installed/
 Testing/
 .cache/
 venv/
+.venv/
 
 *.pyc
 
+build/
 install/
+log/

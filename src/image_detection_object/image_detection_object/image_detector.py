@@ -23,7 +23,7 @@ VisionRunningMode = mp.tasks.vision.RunningMode
 # custom class
 from image_detection_object.gesture_interpreter import HandDetector
 
-from image_detection_object.object_interpreter import ObjectDetectorWrapper
+# from image_detection_object.object_interpreter import ObjectDetectorWrapper
 
 
 # Store the latest detection results
@@ -40,7 +40,7 @@ class ImageSubscriber(Node):
             10)
         self.subscription  # prevent unused variable warning
         self.hand_detector = HandDetector()
-        self.object_detector = ObjectDetectorWrapper()
+        # self.object_detector = ObjectDetectorWrapper()
         self.cv_bridge = CvBridge()
         self.string_publisher = self.create_publisher(
             String,
@@ -57,8 +57,8 @@ class ImageSubscriber(Node):
             
             result, frame = self.hand_detector.run_detection(image)
             # print(f"hand result = {result}")
-            if result == "None":
-                result, frame = self.object_detector.run_detection(image)
+            # if result == "None":
+            #     result, frame = self.object_detector.run_detection(image)
                 
                         # Publish the string message onto ROS
             # else:
