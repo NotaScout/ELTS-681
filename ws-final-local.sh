@@ -10,7 +10,9 @@ source venv/bin/activate
 . install/setup.bash
 export TURTLEBOT3_MODEL=waffle
 
-
+echo "2/4 Starting Cartographer SLAM..."
+ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=False &
+sleep 3
 ros2 run image_detection_object run & 
 
 wait

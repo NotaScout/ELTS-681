@@ -27,9 +27,9 @@ ros2 run apriltag_ros apriltag_node --ros-args \
   -r image_rect:=/video_frames \
   -r camera_info:=/video_frames/camera_info &
 
-echo "2/4 Starting Cartographer SLAM..."
-ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=False &
-sleep 3
+# echo "2/4 Starting Cartographer SLAM..."
+# ros2 launch turtlebot3_cartographer cartographer.launch.py use_sim_time:=False &
+# sleep 3
 
 echo "3/4 Starting Nav2..."
 ros2 launch nav2_bringup navigation_launch.py use_sim_time:=False &
