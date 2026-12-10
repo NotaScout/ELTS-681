@@ -32,7 +32,7 @@ class ImagePublisher(Node):
             self.get_parameter('camera_info_url').value
         )
 
-        self.timer = self.create_timer(0.1, self.publish_images)
+        self.timer = self.create_timer(0.2, self.publish_images)
 
         self.get_logger().info(
             'Publishing compressed images on /video_frames/compressed and /video_frames/camera_info'
@@ -62,7 +62,7 @@ class ImagePublisher(Node):
         success, encoded = cv2.imencode(
             '.jpg',
             frame,
-            [cv2.IMWRITE_JPEG_QUALITY, 70]
+            [cv2.IMWRITE_JPEG_QUALITY, 40]
         )
 
         if not success:
