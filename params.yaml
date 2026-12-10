@@ -1,0 +1,17 @@
+# apriltag:
+#   ros__parameters:
+#     image_transport: compressed
+#     family: 36h11
+#     size: 0.16 # physical tag edge size in meters
+
+# params.yaml
+apriltag:
+  ros__parameters:
+    image_transport: compressed
+    family: 36h11
+    size: 0.16
+    max_hamming: 0          # Reject noisy/corrupted bit reads
+    tag:
+      ids: [0, 5]           # Only detect these specific IDs
+      frames: [dock_tag, target_tag]  # Custom /tf child_frame_id names
+      sizes: [0.16, 0.10]   # Optional per-tag sizes in meters

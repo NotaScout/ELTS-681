@@ -1,89 +1,303 @@
 #!/usr/bin/env python3
-"""Simple camera-based line follower for TurtleBot3 (ROS 2 Humble).
 
-Subscribes to a CompressedImage topic (default: /video_frames/compressed),
-finds a dark line on a light floor in the bottom part of the frame, and steers
-toward it with a proportional controller.
-"""
+import time
+import threading
+
 import cv2
 import numpy as np
+
 import rclpy
-from geometry_msgs.msg import Twist
 from rclpy.node import Node
+
 from sensor_msgs.msg import CompressedImage
+from std_msgs.msg import String, Bool
+from geometry_msgs.msg import Twist
 
 
-class LineFollower(Node):
+class LineFollowing(Node):
+
     def __init__(self):
-        super().__init__('line_follower')
+        super().__init__('line_following')
 
-        # Tunable parameters (override with --ros-args -p name:=value)
-        self.declare_parameter('image_topic', '/video_frames/compressed')
-        self.declare_parameter('linear_speed', 0.05)     # m/s
-        self.declare_parameter('kp', 0.003)              # angular gain (rad/s per pixel)
-        self.declare_parameter('threshold', 80)          # 0-255, line is darker than this
-        self.declare_parameter('roi_top_fraction', 0.6)  # use bottom 40% of image
-        self.declare_parameter('show_debug', True)
+        # ---------------- CONFIGURATION ----------------
 
-        topic = self.get_parameter('image_topic').value
-        self.cmd_pub = self.create_publisher(Twist, 'cmd_vel', 10)
-        self.create_subscription(CompressedImage, topic, self.image_cb, 10)
-        self.get_logger().info(f'Line follower listening on {topic}')
+        self.image_topic = '/video_frames/compressed'
+        self.cmd_vel_topic = '/cmd_vel'
 
-    def image_cb(self, msg: CompressedImage):
-        # Decode the JPEG bytes into an OpenCV image
-        frame = cv2.imdecode(np.frombuffer(msg.data, np.uint8), cv2.IMREAD_COLOR)
-        if frame is None:
-            self.get_logger().warn('Could not decode image')
-            return
-        h, w = frame.shape[:2]
+        # Assumes a DARK line on a LIGHT floor.
+        # Increase this value if the line is not being detected.
+        self.threshold_value = 80
 
-        top = int(h * self.get_parameter('roi_top_fraction').value)
-        roi = frame[top:h, :]
+        # Robot movement
+        self.forward_speed = 0.12
+        self.max_turn_speed = 1.0
 
-        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
-        gray = cv2.GaussianBlur(gray, (5, 5), 0)
-        thresh = self.get_parameter('threshold').value
-        mask = (gray < thresh).astype(np.uint8) * 255  # dark line -> white
+        # Proportional steering gain
+        self.steering_gain = 0.7
 
-        m = cv2.moments(mask)
-        cmd = Twist()
+        # Ignore detections smaller than this many pixels
+        self.min_line_area = 100
 
-        if m['m00'] > 255 * 200:  # at least ~200 line pixels found
-            cx = int(m['m10'] / m['m00'])
-            error = (w / 2) - cx  # positive -> line is to the left
-            cmd.linear.x = self.get_parameter('linear_speed').value
-            cmd.angular.z = self.get_parameter('kp').value * error
-            if self.get_parameter('show_debug').value:
-                cv2.circle(roi, (cx, roi.shape[0] // 2), 6, (0, 0, 255), -1)
+        # Stop if no camera image arrives for this long
+        self.camera_timeout = 1.0
+
+        # ------------------------------------------------
+
+        self.enabled = False
+        self.last_image_time = 0.0
+        self.last_error = 0.0
+
+        self.lock = threading.Lock()
+
+        # ROS subscribers
+        self.image_sub = self.create_subscription(
+            CompressedImage,
+            self.image_topic,
+            self.image_callback,
+            10
+        )
+
+        self.gesture_sub = self.create_subscription(
+            String,
+            '/robot_functions',
+            self.gesture_callback,
+            10
+        )
+
+        self.enable_sub = self.create_subscription(
+            Bool,
+            '/line_following_enabled',
+            self.enable_callback,
+            10
+        )
+
+        # ROS publisher
+        self.cmd_pub = self.create_publisher(
+            Twist,
+            self.cmd_vel_topic,
+            10
+        )
+
+        # Watchdog timer
+        self.watchdog_timer = self.create_timer(
+            0.1,
+            self.watchdog_callback
+        )
+
+        self.get_logger().info('Camera line-following node initialized.')
+        self.get_logger().info('Open palm = enable line following.')
+        self.get_logger().info('Fist = disable line following.')
+
+    # --------------------------------------------------
+    # GESTURE CONTROL
+    # --------------------------------------------------
+
+    def gesture_callback(self, msg):
+
+        gesture = msg.data.lower().strip().replace('-', '_')
+
+        open_palm = [
+            'open_palm',
+            'open palm',
+            'palm',
+            'five',
+            'paper'
+        ]
+
+        fist = [
+            'fist',
+            'closed_fist',
+            'closed fist',
+            'rock'
+        ]
+
+        if gesture in open_palm:
+            self.set_enabled(True)
+
+        elif gesture in fist:
+            self.set_enabled(False)
+
+    def enable_callback(self, msg):
+        self.set_enabled(msg.data)
+
+    def set_enabled(self, state):
+
+        with self.lock:
+            if self.enabled == state:
+                return
+
+            self.enabled = state
+
+        if state:
+            self.last_image_time = time.time()
+            self.get_logger().info('LINE FOLLOWING ENABLED')
         else:
-            # Line lost: stop and rotate slowly to search
-            cmd.linear.x = 0.0
-            cmd.angular.z = 0.3
+            self.stop_robot()
+            self.get_logger().info('LINE FOLLOWING DISABLED')
 
-        self.cmd_pub.publish(cmd)
+    # --------------------------------------------------
+    # CAMERA PROCESSING
+    # --------------------------------------------------
 
-        # if self.get_parameter('show_debug').value:
-        #     cv2.imshow('roi', roi)
-        #     cv2.imshow('mask', mask)
-        #     cv2.waitKey(1)
+    def image_callback(self, msg):
 
-    def stop(self):
-        self.cmd_pub.publish(Twist())
+        self.last_image_time = time.time()
+
+        if not self.enabled:
+            return
+
+        try:
+            image_data = np.frombuffer(msg.data, dtype=np.uint8)
+            frame = cv2.imdecode(image_data, cv2.IMREAD_COLOR)
+
+            if frame is None:
+                return
+
+            height, width = frame.shape[:2]
+
+            # Process the lower portion of the image.
+            roi = frame[int(height * 0.55):height, :]
+
+            gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+            blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+
+            # Detect dark line.
+            _, threshold = cv2.threshold(
+                blurred,
+                self.threshold_value,
+                255,
+                cv2.THRESH_BINARY_INV
+            )
+
+            # Clean up noise.
+            kernel = np.ones((5, 5), np.uint8)
+            threshold = cv2.morphologyEx(
+                threshold,
+                cv2.MORPH_OPEN,
+                kernel
+            )
+
+            # Divide ROI into horizontal sections.
+            roi_height = threshold.shape[0]
+
+            sections = [
+                threshold[int(roi_height * 0.65):roi_height, :],
+                threshold[int(roi_height * 0.30):int(roi_height * 0.65), :],
+                threshold[:int(roi_height * 0.30), :]
+            ]
+
+            centers = []
+            weights = [0.6, 0.3, 0.1]
+
+            for section in sections:
+
+                contours, _ = cv2.findContours(
+                    section,
+                    cv2.RETR_EXTERNAL,
+                    cv2.CHAIN_APPROX_SIMPLE
+                )
+
+                if not contours:
+                    continue
+
+                largest = max(contours, key=cv2.contourArea)
+
+                if cv2.contourArea(largest) < self.min_line_area:
+                    continue
+
+                moments = cv2.moments(largest)
+
+                if moments['m00'] == 0:
+                    continue
+
+                center_x = moments['m10'] / moments['m00']
+                centers.append(center_x)
+
+            if not centers:
+                self.stop_robot()
+                return
+
+            # Give the closest section the greatest influence.
+            if len(centers) == 1:
+                target_x = centers[0]
+            else:
+                target_x = np.average(
+                    centers,
+                    weights=weights[:len(centers)]
+                )
+
+            # Normalized tracking error.
+            image_center = width / 2.0
+            error = (target_x - image_center) / image_center
+
+            # PROPORTIONAL CONTROL.
+            angular_z = self.steering_gain * error
+
+            angular_z = max(
+                -self.max_turn_speed,
+                min(self.max_turn_speed, angular_z)
+            )
+
+            # Slow down when the line is far from center.
+            speed_scale = max(0.35, 1.0 - abs(error))
+
+            linear_x = self.forward_speed * speed_scale
+
+            command = Twist()
+            command.linear.x = linear_x
+            command.angular.z = -angular_z
+
+            self.cmd_pub.publish(command)
+
+        except Exception as error:
+            self.get_logger().error(
+                f'Camera processing error: {error}'
+            )
+            self.stop_robot()
+
+    # --------------------------------------------------
+    # SAFETY WATCHDOG
+    # --------------------------------------------------
+
+    def watchdog_callback(self):
+
+        if not self.enabled:
+            return
+
+        if time.time() - self.last_image_time > self.camera_timeout:
+            self.stop_robot()
+
+    # --------------------------------------------------
+    # STOP ROBOT
+    # --------------------------------------------------
+
+    def stop_robot(self):
+
+        command = Twist()
+        command.linear.x = 0.0
+        command.angular.z = 0.0
+
+        self.cmd_pub.publish(command)
 
 
-def main():
-    rclpy.init()
-    node = LineFollower()
+def main(args=None):
+
+    rclpy.init(args=args)
+
+    node = LineFollowing()
+
     try:
         rclpy.spin(node)
+
     except KeyboardInterrupt:
         pass
+
     finally:
-        node.stop()
+        node.stop_robot()
         node.destroy_node()
-        cv2.destroyAllWindows()
-        rclpy.shutdown()
+
+        if rclpy.ok():
+            rclpy.shutdown()
 
 
 if __name__ == '__main__':
